@@ -1,6 +1,8 @@
 import json
 import os
+import random
 import re
+import time
 from typing import Any
 
 import requests
@@ -13,6 +15,10 @@ load_dotenv()
 APP_ENV = os.getenv("APP_ENV", "development").lower()
 REQUIRE_AUTH = os.getenv("REQUIRE_AUTH", "false").lower() == "true"
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_FALLBACK_MODELS = [
+    m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()
+]
+GEMINI_MAX_RETRIES = int(os.getenv("GEMINI_MAX_RETRIES", "2"))
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b")
 OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "120"))
@@ -312,6 +318,46 @@ def legacy_analysis(text: str, page_count: int | None) -> dict[str, Any]:
         "interview_videos": INTERVIEW_VIDEOS,
     }
 
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+def call_gemini_with_retry(key: str, payload: dict[str, Any]) -> requests.Response:
+    """Call Gemini, retrying transient overload errors and falling back to other models."""
+    models = [MODEL] + [m for m in GEMINI_FALLBACK_MODELS if m != MODEL]
+    last_error = "Gemini request failed."
+    for model in models:
+        for attempt in range(GEMINI_MAX_RETRIES + 1):
+            try:
+                response = requests.post(
+                    URL.format(model=model),
+                    headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                    json=payload,
+                    timeout=90,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                last_error = f"Could not reach Gemini ({model})."
+                if attempt < GEMINI_MAX_RETRIES:
+                    time.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.5))
+                continue
+
+            if response.ok:
+                return response
+
+            try:
+                detail = response.json().get("error", {}).get("message", "")
+            except ValueError:
+                detail = ""
+            last_error = f"Gemini request failed (HTTP {response.status_code}). {detail}".strip()
+
+            if response.status_code not in RETRYABLE_STATUS:
+                raise RuntimeError(last_error)
+            if attempt < GEMINI_MAX_RETRIES:
+                retry_after = response.headers.get("Retry-After", "")
+                delay = float(retry_after) if retry_after.isdigit() else min(2 ** attempt, 8)
+                time.sleep(min(delay, 10) + random.uniform(0, 0.5))
+    raise RuntimeError(last_error)
+
+
 @app.post("/api/analyze-resume")
 def analyze_resume(request: AnalyzeRequest, _: dict[str, Any] | None = Depends(verify_user)):
     text = request.text.strip()
@@ -335,18 +381,7 @@ def analyze_resume(request: AnalyzeRequest, _: dict[str, Any] | None = Depends(v
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                 "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
             }
-            response = requests.post(
-                URL.format(model=MODEL),
-                headers={"Content-Type": "application/json", "x-goog-api-key": key},
-                json=payload,
-                timeout=90,
-            )
-            if not response.ok:
-                try:
-                    detail = response.json().get("error", {}).get("message", "")
-                except ValueError:
-                    detail = ""
-                raise RuntimeError(f"Gemini request failed (HTTP {response.status_code}). {detail}".strip())
+            response = call_gemini_with_retry(key, payload)
 
             parts = response.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
             raw = "".join(part.get("text", "") for part in parts if isinstance(part, dict)).strip()

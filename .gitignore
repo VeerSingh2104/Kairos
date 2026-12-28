@@ -7,3 +7,4 @@ dist-ssr/
 firebase-service-account*.json
 service-account*.json
 *-firebase-adminsdk-*.json
+__pycache__/
